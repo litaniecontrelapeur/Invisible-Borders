@@ -25,12 +25,14 @@ fn main() {
 
 #[cfg(all(windows, target_pointer_width = "64"))]
 mod win {
+    mod menu;
+    mod startup;
     use super::eligible_style;
     use std::cell::{Cell, RefCell};
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
     use std::ffi::c_void;
     use std::mem::{size_of, zeroed};
-    use std::ptr::{null, null_mut};
+    use std::ptr::null;
     use std::sync::atomic::{AtomicIsize, Ordering};
 
     type Hwnd = isize;
@@ -93,7 +95,12 @@ mod win {
         fn UnhookWinEvent(hook: Handle) -> Bool;
         fn SetTimer(hwnd: Hwnd, id: usize, delay: u32, proc: *const c_void) -> usize;
         fn KillTimer(hwnd: Hwnd, id: usize) -> Bool;
-        fn LoadIconW(instance: Handle, name: *const u16) -> Handle;
+        fn SetProcessDpiAwarenessContext(context: Handle) -> Bool;
+        fn GetSystemMetrics(index: i32) -> i32;
+        fn SystemParametersInfoW(action: u32, size: u32, data: *mut c_void, flags: u32) -> Bool;
+        fn CreateIconFromResourceEx(bits: *const u8, size: u32, icon: Bool, version: u32,
+            width: i32, height: i32, flags: u32) -> Handle;
+        fn DestroyIcon(icon: Handle) -> Bool;
         fn CreatePopupMenu() -> Handle;
         fn AppendMenuW(menu: Handle, flags: u32, id: usize, text: *const u16) -> Bool;
         fn TrackPopupMenu(menu: Handle, flags: u32, x: i32, y: i32, reserved: i32,
@@ -102,6 +109,11 @@ mod win {
         fn GetCursorPos(pt: *mut Point) -> Bool;
         fn SetForegroundWindow(hwnd: Hwnd) -> Bool;
         fn MessageBoxW(hwnd: Hwnd, text: *const u16, caption: *const u16, flags: u32) -> i32;
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(key: Handle, path: *const u16, name: *const u16, flags: u32,
+            kind: *mut u32, data: *mut c_void, size: *mut u32) -> i32;
     }
     #[link(name = "kernel32")]
     extern "system" {
@@ -162,6 +174,8 @@ mod win {
     const CMD_TOGGLE: i32 = 1;
     const CMD_REFRESH: i32 = 2;
     const CMD_EXIT: i32 = 3;
+    const CMD_STARTUP: i32 = 4;
+    const HKCU: Handle = 0x8000_0001u32 as i32 as Handle;
 
     static HOST: AtomicIsize = AtomicIsize::new(0);
     thread_local! {
@@ -178,7 +192,7 @@ mod win {
     struct State {
         enabled: bool,
         saved: HashMap<Hwnd, Saved>,
-        pending: HashSet<Hwnd>,
+        pending: Vec<Hwnd>,
         hooks: Vec<Handle>,
         timer: bool,
         previous: Hwnd,
@@ -186,27 +200,27 @@ mod win {
     }
     impl State {
         fn new() -> Self {
-            Self { enabled: true, saved: HashMap::new(), pending: HashSet::new(),
+            Self { enabled: true, saved: HashMap::new(), pending: Vec::new(),
                 hooks: Vec::new(), timer: false, previous: 0, tray_retries: 0 }
         }
-        unsafe fn apply(&mut self, hwnd: Hwnd) {
-            if !self.enabled || !eligible(hwnd) { return; }
-            let Some(id) = identity(hwnd) else { return; };
+        unsafe fn apply(&mut self, hwnd: Hwnd) -> bool {
+            let Some(id) = eligible(hwnd) else { return false; };
             if self.saved.get(&hwnd).map(|x| x.identity != id).unwrap_or(false) {
                 self.saved.remove(&hwnd);
             }
             let before = get_border(hwnd);
-            if before == Some(NONE) { return; }
+            if before == Some(NONE) { return true; }
             // Preserve the last observable non-invisible color. If DWM does not
             // expose a readable color on this build, restore its default instead.
             let old = before.or_else(|| self.saved.get(&hwnd).map(|x| x.color)).unwrap_or(DEFAULT);
             if set_border(hwnd, NONE) {
                 self.saved.insert(hwnd, Saved { identity: id, color: old });
             }
+            true
         }
         unsafe fn queue_retry(&mut self, host: Hwnd, hwnd: Hwnd) {
-            if !self.enabled || !eligible(hwnd) { return; }
-            self.pending.insert(hwnd);
+            if self.pending.contains(&hwnd) { return; }
+            self.pending.push(hwnd);
             // One coalesced, finite retry after asynchronous window initialization.
             if !self.timer {
                 self.timer = SetTimer(host, TIMER, RETRY_MS, null()) != 0;
@@ -216,7 +230,7 @@ mod win {
         unsafe fn handle_event(&mut self, host: Hwnd, event: u32, hwnd: Hwnd) {
             if event == OBJECT_DESTROY {
                 self.saved.remove(&hwnd);
-                self.pending.remove(&hwnd);
+                self.pending.retain(|&h| h != hwnd);
                 if self.previous == hwnd { self.previous = 0; }
                 return;
             }
@@ -224,27 +238,33 @@ mod win {
             if event == FOREGROUND {
                 let old = self.previous;
                 self.previous = hwnd;
-                if old != 0 && old != hwnd {
-                    self.apply(old);
+                if old != 0 && old != hwnd && self.apply(old) {
                     self.queue_retry(host, old);
                 }
             }
-            self.apply(hwnd);
-            self.queue_retry(host, hwnd);
+            if self.apply(hwnd) { self.queue_retry(host, hwnd); }
+        }
+        unsafe fn reconcile(&mut self) {
+            if !self.enabled { return; }
+            self.saved.retain(|&h, s| identity(h) == Some(s.identity));
+            // EnumWindows invokes the callback synchronously on this thread.
+            EnumWindows(Some(apply_window), self as *mut State as Lparam);
         }
         unsafe fn refresh(&mut self, host: Hwnd) {
             if !self.enabled { return; }
-            self.saved.retain(|&h, s| identity(h) == Some(s.identity));
-            for hwnd in enumerate() { self.apply(hwnd); }
+            self.reconcile();
             let fg = GetForegroundWindow();
             self.previous = fg;
-            self.queue_retry(host, fg);
+            if eligible(fg).is_some() { self.queue_retry(host, fg); }
         }
         unsafe fn flush(&mut self, host: Hwnd) {
             KillTimer(host, TIMER);
             self.timer = false;
-            let pending = std::mem::take(&mut self.pending);
-            for hwnd in pending { self.apply(hwnd); }
+            if !self.enabled { return; }
+            for index in 0..self.pending.len() {
+                self.apply(self.pending[index]);
+            }
+            self.pending.clear();
         }
         unsafe fn restore(&mut self, host: Hwnd) {
             self.enabled = false;
@@ -274,10 +294,10 @@ mod win {
         let tid = GetWindowThreadProcessId(hwnd, &mut pid);
         if tid == 0 || pid == 0 { None } else { Some(Identity { pid, tid }) }
     }
-    unsafe fn eligible(hwnd: Hwnd) -> bool {
-        if hwnd == 0 || GetAncestor(hwnd, 2) != hwnd { return false; }
-        let Some(id) = identity(hwnd) else { return false; };
-        id.pid != GetCurrentProcessId() && eligible_style(GetWindowLongPtrW(hwnd, -16) as u32)
+    unsafe fn eligible(hwnd: Hwnd) -> Option<Identity> {
+        if hwnd == 0 || GetAncestor(hwnd, 2) != hwnd ||
+            !eligible_style(GetWindowLongPtrW(hwnd, -16) as u32) { return None; }
+        identity(hwnd).filter(|id| id.pid != GetCurrentProcessId())
     }
     unsafe fn get_border(hwnd: Hwnd) -> Option<u32> {
         let mut value = DEFAULT;
@@ -287,21 +307,47 @@ mod win {
     unsafe fn set_border(hwnd: Hwnd, value: u32) -> bool {
         DwmSetWindowAttribute(hwnd, BORDER, (&value as *const u32).cast(), 4) >= 0
     }
-    unsafe extern "system" fn collect(hwnd: Hwnd, data: Lparam) -> Bool {
-        (*(data as *mut Vec<Hwnd>)).push(hwnd);
+    unsafe extern "system" fn apply_window(hwnd: Hwnd, data: Lparam) -> Bool {
+        (*(data as *mut State)).apply(hwnd);
         1
-    }
-    unsafe fn enumerate() -> Vec<Hwnd> {
-        let mut windows = Vec::new();
-        EnumWindows(Some(collect), (&mut windows as *mut Vec<Hwnd>) as Lparam);
-        windows
     }
     unsafe extern "system" fn event_proc(_: Handle, event: u32, hwnd: Hwnd, object: i32, child: i32, _: u32, _: u32) {
         if hwnd == 0 || object != 0 || child != 0 { return; }
         let host = HOST.load(Ordering::Relaxed);
-        if host != 0 && (event == OBJECT_DESTROY || eligible(hwnd)) {
+        if host != 0 && (event == OBJECT_DESTROY || eligible(hwnd).is_some()) {
             PostMessageW(host, WM_APP_EVENT, event as usize, hwnd);
         }
+    }
+    unsafe fn read_dword(path: &str, name: &str) -> Result<u32, i32> {
+        let mut value = 0u32;
+        let mut size = 4;
+        let result = RegGetValueW(HKCU, wide(path).as_ptr(),
+            wide(name).as_ptr(), 0x10, std::ptr::null_mut(), (&mut value as *mut u32).cast(), &mut size);
+        if result == 0 { Ok(value) } else { Err(result) }
+    }
+    unsafe fn light_theme(name: &str) -> bool {
+        read_dword("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", name).unwrap_or(1) != 0
+    }
+    unsafe fn high_contrast() -> bool {
+        #[repr(C)]
+        struct HighContrast { size: u32, flags: u32, scheme: *const u16 }
+        let mut settings = HighContrast { size: size_of::<HighContrast>() as u32, flags: 0, scheme: null() };
+        SystemParametersInfoW(0x42, settings.size, (&mut settings as *mut HighContrast).cast(), 0);
+        settings.flags & 1 != 0
+    }
+    unsafe fn tray_icon() -> Handle {
+        let bytes: &[u8] = if light_theme("SystemUsesLightTheme") {
+            include_bytes!("tray-light.ico")
+        } else {
+            include_bytes!("tray-dark.ico")
+        };
+        // The ICO directory contains one entry per supported tray size.
+        let size = GetSystemMetrics(49); // SM_CXSMICON
+        let entry = bytes[6..].chunks_exact(16).take(bytes[4] as usize)
+            .min_by_key(|entry| (entry[0] as i32 - size).abs()).unwrap();
+        let length = u32::from_le_bytes(entry[8..12].try_into().unwrap());
+        let offset = u32::from_le_bytes(entry[12..16].try_into().unwrap()) as usize;
+        CreateIconFromResourceEx(bytes[offset..].as_ptr(), length, 1, 0x30000, size, size, 0)
     }
     unsafe fn tray(host: Hwnd, action: u32, enabled: bool) -> bool {
         let mut data: NotifyIconData = zeroed();
@@ -310,10 +356,14 @@ mod win {
         data.id = 1;
         data.flags = 1 | 2 | 4; // NIF_MESSAGE, NIF_ICON, NIF_TIP
         data.callback = WM_APP_TRAY;
-        data.icon = LoadIconW(0, 32512usize as *const u16); // stock application icon
+        if action == NIM_DELETE { return Shell_NotifyIconW(action, &mut data) != 0; }
+        data.icon = tray_icon();
+        if data.icon == 0 { return false; }
         let tip = if enabled { "Invisible Borders - active" } else { "Invisible Borders - paused" };
         for (slot, ch) in data.tip.iter_mut().zip(tip.encode_utf16()) { *slot = ch; }
-        Shell_NotifyIconW(action, &mut data) != 0
+        let success = Shell_NotifyIconW(action, &mut data) != 0;
+        DestroyIcon(data.icon);
+        success
     }
     unsafe fn try_tray(host: Hwnd) {
         let enabled = STATE.with(|s| s.borrow().enabled);
@@ -331,19 +381,7 @@ mod win {
     }
     unsafe fn popup(host: Hwnd) {
         let enabled = STATE.with(|s| s.borrow().enabled);
-        let menu = CreatePopupMenu();
-        if menu == 0 { return; }
-        let toggle = if enabled { "Pause and restore borders" } else { "Enable invisible borders" };
-        AppendMenuW(menu, 0, CMD_TOGGLE as usize, wide(toggle).as_ptr());
-        AppendMenuW(menu, if enabled { 0 } else { 1 }, CMD_REFRESH as usize, wide("Reapply invisible borders").as_ptr());
-        AppendMenuW(menu, 0x0800, 0, null());
-        AppendMenuW(menu, 0, CMD_EXIT as usize, wide("Exit and restore borders").as_ptr());
-        let mut pt = Point { x: 0, y: 0 };
-        if GetCursorPos(&mut pt) == 0 { DestroyMenu(menu); return; }
-        SetForegroundWindow(host);
-        let choice = TrackPopupMenu(menu, 0x0100 | 0x0080 | 0x0002, pt.x, pt.y, 0, host, null());
-        DestroyMenu(menu);
-        PostMessageW(host, WM_NULL, 0, 0);
+        let choice = menu::track(host, enabled);
         match choice {
             CMD_TOGGLE => {
                 STATE.with(|s| {
@@ -357,22 +395,24 @@ mod win {
                 tray(host, NIM_MODIFY, enabled);
             }
             CMD_REFRESH => STATE.with(|s| s.borrow_mut().refresh(host)),
+            CMD_STARTUP => {
+                if !startup::toggle() { error("Could not change the sign-in startup setting."); }
+            }
             CMD_EXIT => { PostMessageW(host, WM_CLOSE, 0, 0); }
             _ => {}
         }
     }
     unsafe extern "system" fn wnd_proc(host: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lresult {
         match msg {
+            menu::WM_MEASUREITEM => menu::measure(l),
+            menu::WM_DRAWITEM => menu::draw(l),
             WM_APP_EVENT => { STATE.with(|s| { if let Ok(mut s) = s.try_borrow_mut() { s.handle_event(host, w as u32, l); } }); 0 }
             WM_TIMER if w == TIMER => { STATE.with(|s| { if let Ok(mut s) = s.try_borrow_mut() { s.flush(host); } }); 0 }
             WM_TIMER if w == RECONCILE_TIMER => {
                 // DWM does not expose a universal event for border-color writes.
                 // Repair changes that arrive without a foreground/show event.
                 STATE.with(|s| { if let Ok(mut s) = s.try_borrow_mut() {
-                    if s.enabled {
-                        s.saved.retain(|&h, v| identity(h) == Some(v.identity));
-                        for hwnd in enumerate() { s.apply(hwnd); }
-                    }
+                    s.reconcile();
                 }});
                 0
             }
@@ -386,7 +426,14 @@ mod win {
                 0
             }
             WM_DWMCOLORIZATIONCOLORCHANGED | WM_THEMECHANGED | WM_SETTINGCHANGE => {
-                STATE.with(|s| { if let Ok(mut s) = s.try_borrow_mut() { s.refresh(host); } }); 0
+                if let Some(enabled) = STATE.with(|s| {
+                    let mut state = s.try_borrow_mut().ok()?;
+                    state.refresh(host);
+                    Some(state.enabled)
+                }) {
+                    tray(host, NIM_MODIFY, enabled);
+                }
+                0
             }
             WM_QUERYENDSESSION => 1,
             WM_ENDSESSION if w != 0 => { DestroyWindow(host); 0 }
@@ -436,6 +483,7 @@ mod win {
         let last = GetLastError();
         if mutex == 0 { error("Could not initialize single-instance protection."); return 1; }
         if last == ERROR_ALREADY_EXISTS { CloseHandle(mutex); return 0; }
+        SetProcessDpiAwarenessContext(-4); // Per-monitor v2
         let class_name = wide(CLASS);
         let instance = GetModuleHandleW(null());
         let wc = WndClass { style: 0, proc: Some(wnd_proc), cls_extra: 0, wnd_extra: 0,
@@ -466,6 +514,9 @@ mod win {
             error("Could not start the fallback reconciliation timer."); return 1;
         }
         STATE.with(|s| s.borrow_mut().refresh(host));
+        if !startup::initialize() {
+            error("Could not enable startup at sign-in. Check the executable path and Windows startup settings.");
+        }
         try_tray(host);
         let mut msg: Msg = zeroed();
         let exit = loop {

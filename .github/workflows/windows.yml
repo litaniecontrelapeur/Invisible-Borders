@@ -8,17 +8,27 @@ permissions:
 jobs:
   windows-x64:
     runs-on: windows-2022
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     timeout-minutes: 15
     env:
       RUSTFLAGS: '-C target-feature=+crt-static'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Set up Rust MSVC
         shell: pwsh
         run: |
           rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
           rustup override set stable-x86_64-pc-windows-msvc
           rustc --version
+      - name: Read package version
+        id: version
+        shell: pwsh
+        run: |
+          $metadata = cargo metadata --format-version 1 --no-deps --offline --locked | ConvertFrom-Json
+          $project = $metadata.packages | Where-Object name -eq 'invisible-borders'
+          if ($project.version -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected a stable version' }
+          "version=$($project.version)" >> $env:GITHUB_OUTPUT
       - name: Run unit tests
         run: cargo test --locked --offline --target x86_64-pc-windows-msvc
       - name: Build optimized standalone executable
@@ -32,8 +42,38 @@ jobs:
           $hash = (Get-FileHash dist/InvisibleBorders.exe -Algorithm SHA256).Hash.ToLower()
           Set-Content -Path dist/SHA256.txt -Value "$hash  InvisibleBorders.exe" -Encoding ascii
       - name: Upload Windows x64 package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: InvisibleBorders-Windows-x64
           path: dist/
           if-no-files-found: error
+
+  release:
+    needs: windows-x64
+    if: github.ref == 'refs/heads/main' && github.ref_type == 'branch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ needs.windows-x64.outputs.version }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: v${{ needs.windows-x64.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: InvisibleBorders-Windows-x64
+          path: dist
+      - name: Publish each version once
+        run: |
+          if gh release view "$TAG" --json tagName >/dev/null; then
+            echo "$TAG already published"
+            exit 0
+          fi
+          (cd dist && sha256sum -c SHA256.txt)
+          archive="InvisibleBorders-$TAG-Windows-x64.zip"
+          (cd dist && zip -q "../$archive" *)
+          sha256sum "$archive" > "$archive.sha256"
+          gh release create "$TAG" "$archive" "$archive.sha256" \
+            --target "$GITHUB_SHA" --title "Invisible Borders $TAG" --generate-notes

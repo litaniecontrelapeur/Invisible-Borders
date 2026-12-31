@@ -23,21 +23,23 @@ try {
         $to = Join-Path $install $name
         if ($from -ne $to) { Copy-Item -LiteralPath $from -Destination $to -Force }
     }
-    $shell = New-Object -ComObject WScript.Shell
-    $shortcut = $shell.CreateShortcut($link)
-    $shortcut.TargetPath = $exe
-    $shortcut.WorkingDirectory = $install
-    $shortcut.Description = 'Invisible Borders - hide native Windows 11 window borders'
-    $shortcut.Save()
     $p = Start-Process -FilePath $exe -PassThru
     Start-Sleep -Milliseconds 1000
     $p.Refresh()
     if ($p.HasExited -and $p.ExitCode -ne 0) {
-        Remove-Item -LiteralPath $link -Force -ErrorAction SilentlyContinue
-        throw 'The application reported a startup error. Automatic startup was removed.'
+        throw 'The application reported a startup error.'
     }
+    $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+    $settings = 'HKCU:\Software\InvisibleBorders'
+    $disabled = (Get-ItemProperty -LiteralPath $settings -Name StartupDisabled -ErrorAction SilentlyContinue).StartupDisabled
+    $command = (Get-ItemProperty -LiteralPath $run -Name InvisibleBorders -ErrorAction SilentlyContinue).InvisibleBorders
+    if ($disabled -ne 1 -and $command -ne ('"' + $exe + '"')) {
+        throw 'The application did not register for startup at sign-in.'
+    }
+    # Migrate the previous version's shortcut to the app-managed Run entry.
+    if (Test-Path -LiteralPath $link) { Remove-Item -LiteralPath $link -Force }
     Write-Host "Installed: $exe"
-    Write-Host 'Automatic startup enabled for this user. Find Invisible Borders in the notification area.'
+    Write-Host 'Use Start at sign-in in the notification area to change automatic startup.'
     exit 0
 } catch {
     Write-Host $_.Exception.Message -ForegroundColor Red

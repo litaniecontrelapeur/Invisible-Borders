@@ -10,6 +10,14 @@ try {
         if ($p.ExitCode -ne 0) { throw 'Could not stop the application safely. Exit from the notification area and try again.' }
     }
     if (Test-Path -LiteralPath $link) { Remove-Item -LiteralPath $link -Force }
+    $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+    if (Get-ItemProperty -LiteralPath $run -Name InvisibleBorders -ErrorAction SilentlyContinue) {
+        Remove-ItemProperty -LiteralPath $run -Name InvisibleBorders
+    }
+    $settings = 'HKCU:\Software\InvisibleBorders'
+    if (Get-ItemProperty -LiteralPath $settings -Name StartupDisabled -ErrorAction SilentlyContinue) {
+        Remove-ItemProperty -LiteralPath $settings -Name StartupDisabled
+    }
     foreach ($name in @('InvisibleBorders.exe','Uninstall.ps1','Uninstall.cmd','Desinstalar.ps1','Desinstalar.cmd')) {
         $path = Join-Path $install $name
         if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }

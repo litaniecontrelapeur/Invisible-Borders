@@ -1,6 +1,6 @@
 [package]
 name = "invisible-borders"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.74"
 
@@ -9,7 +9,7 @@ name = "InvisibleBorders"
 path = "src/main.rs"
 
 [profile.release]
-opt-level = 3
+opt-level = "s"
 lto = true
 codegen-units = 1
 panic = "abort"
