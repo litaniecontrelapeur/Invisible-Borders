@@ -1,4 +1,4 @@
-﻿# Invisible Borders 0.3.0 (experimental)
+﻿# Invisible Borders 0.3
 
 Native Rust utility for Windows 11, designed to hide DWM window borders while preserving window geometry, rounded corners and shadows. No Windhawk, injected DLLs, Electron, WebView2, system services, network access or third-party Cargo dependencies. All application text and installation scripts are in English.
 
