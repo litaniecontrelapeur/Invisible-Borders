@@ -31,6 +31,7 @@ mod win {
     use super::eligible_style;
     use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
+    use std::time::{Duration, Instant};
     use std::ffi::c_void;
     use std::mem::{size_of, zeroed};
     use std::ptr::null;
@@ -152,18 +153,33 @@ mod win {
     const WM_APP_TRAY: u32 = 0x8002;
     const WM_APP_RETRY_TRAY: u32 = 0x8003;
     const FOREGROUND: u32 = 0x0003;
+    const MINIMIZE_START: u32 = 0x0016;
     const MINIMIZE_END: u32 = 0x0017;
     const OBJECT_CREATE: u32 = 0x8000;
     const OBJECT_DESTROY: u32 = 0x8001;
     const OBJECT_SHOW: u32 = 0x8002;
     const OBJECT_STATECHANGE: u32 = 0x800A;
     const OBJECT_UNCLOAKED: u32 = 0x8018;
+    const MOVESIZE_START: u32 = 0x000A;
     const MOVESIZE_END: u32 = 0x000B;
     const TIMER: usize = 1;
     const TRAY_TIMER: usize = 2;
     const RECONCILE_TIMER: usize = 3;
     const RECONCILE_MS: u32 = 1500;
-    const RETRY_MS: u32 = 120;
+    const RETRY_MS: [u64; 5] = [16, 48, 112, 224, 400];
+    struct Retry { hwnd: Hwnd, start: Instant, step: usize }
+    impl Retry {
+        fn deadline(&self) -> Instant {
+            self.start + Duration::from_millis(RETRY_MS[self.step])
+        }
+        fn advance(&mut self, now: Instant) -> bool {
+            // Skip missed frames when the message loop was busy.
+            while self.step < RETRY_MS.len() && self.deadline() <= now {
+                self.step += 1;
+            }
+            self.step < RETRY_MS.len()
+        }
+    }
     const ERROR_ALREADY_EXISTS: u32 = 183;
     const NIM_ADD: u32 = 0;
     const NIM_MODIFY: u32 = 1;
@@ -183,6 +199,16 @@ mod win {
         static MENU_OPEN: Cell<bool> = const { Cell::new(false) };
     }
 
+    #[test]
+    fn retry_skips_missed_frames_and_expires() {
+        let start = Instant::now();
+        let mut retry = Retry { hwnd: 1, start, step: 0 };
+        assert_eq!(retry.deadline(), start + Duration::from_millis(16));
+        assert!(retry.advance(start + Duration::from_millis(100)));
+        assert_eq!(retry.deadline(), start + Duration::from_millis(112));
+        assert!(!retry.advance(start + Duration::from_millis(400)));
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     struct Identity { pid: u32, tid: u32 }
     #[derive(Clone, Copy)]
@@ -191,18 +217,19 @@ mod win {
     struct State {
         enabled: bool,
         saved: HashMap<Hwnd, Saved>,
-        pending: Vec<Hwnd>,
+        pending: Vec<Retry>,
         hooks: Vec<Handle>,
-        timer: bool,
+        timer: Option<Instant>,
         previous: Hwnd,
         tray_retries: u8,
     }
     impl State {
         fn new() -> Self {
             Self { enabled: true, saved: HashMap::new(), pending: Vec::new(),
-                hooks: Vec::new(), timer: false, previous: 0, tray_retries: 0 }
+                hooks: Vec::new(), timer: None, previous: 0, tray_retries: 0 }
         }
-        unsafe fn apply(&mut self, hwnd: Hwnd) -> bool {
+        // Return whether a later frame may still need correction.
+        unsafe fn apply(&mut self, hwnd: Hwnd, transient: bool) -> bool {
             let Some(id) = eligible(hwnd) else { return false; };
             if self.saved.get(&hwnd).map(|x| x.identity != id).unwrap_or(false) {
                 self.saved.remove(&hwnd);
@@ -211,7 +238,11 @@ mod win {
             if let Some(saved) = self.saved.get_mut(&hwnd) {
                 if current.is_none() || current == Some(saved.applied) {
                     let Some(target) = border::top_match(hwnd, saved.applied) else { return true; };
-                    if current.is_none() {
+                    if transient {
+                        // Do not discard a good match based on an animation frame.
+                        if target == NONE { return true; }
+                        if target == saved.applied { return false; }
+                    } else if current.is_none() {
                         if let Some(color) = border::visible_color(hwnd) {
                             if color != DEFAULT && color != saved.applied {
                                 saved.color = color;
@@ -221,36 +252,70 @@ mod win {
                     if current != Some(target) && set_border(hwnd, target) {
                         saved.applied = target;
                     }
-                    return true;
+                    return saved.applied == NONE;
                 }
                 self.saved.remove(&hwnd);
             }
             let (color, sampled) = match current {
-                Some(NONE) => return true,
+                Some(NONE) => return false,
                 Some(color) => (color, false),
                 None => {
                     let Some(color) = border::visible_color(hwnd) else { return true; };
                     (color, true)
                 }
             };
-            if set_border(hwnd, NONE) {
-                self.saved.insert(hwnd, Saved { identity: id, color, sampled, applied: NONE });
+            // A contrasting edge may already be visible on the first show.
+            let applied = if color == DEFAULT {
+                border::top_match(hwnd, NONE).unwrap_or(NONE)
+            } else { NONE };
+            if set_border(hwnd, applied) {
+                self.saved.insert(hwnd, Saved { identity: id, color, sampled, applied });
             }
             true
         }
         unsafe fn queue_retry(&mut self, host: Hwnd, hwnd: Hwnd) {
-            if self.pending.contains(&hwnd) { return; }
-            self.pending.push(hwnd);
-            // One coalesced, finite retry after asynchronous window initialization.
-            if !self.timer {
-                self.timer = SetTimer(host, TIMER, RETRY_MS, null()) != 0;
-                if !self.timer { self.pending.clear(); }
+            if self.pending.iter().any(|r| r.hwnd == hwnd) { return; }
+            self.pending.push(Retry { hwnd, start: Instant::now(), step: 0 });
+            self.arm(host);
+        }
+        unsafe fn arm(&mut self, host: Hwnd) {
+            let Some(next) = self.pending.iter().map(Retry::deadline).min() else { return; };
+            if self.timer.is_some_and(|due| due <= next) { return; }
+            let delay = next.saturating_duration_since(Instant::now()).as_millis() + 1;
+            if SetTimer(host, TIMER, delay as u32, null()) != 0 {
+                self.timer = Some(next);
+            } else {
+                self.pending.clear();
+                self.timer = None;
             }
+        }
+        unsafe fn on_change(&mut self, host: Hwnd, hwnd: Hwnd) {
+            // Coalesce repeated notifications before the first scheduled check.
+            if self.pending.iter().any(|r| r.hwnd == hwnd && r.step == 0)
+                && self.saved.contains_key(&hwnd) { return; }
+            let Some(id) = eligible(hwnd) else { return; };
+            if self.saved.get(&hwnd).is_some_and(|s| id != s.identity) {
+                self.saved.remove(&hwnd);
+            }
+            if let Some(saved) = self.saved.get_mut(&hwnd) {
+                // Reuse the last good color even while the frame is unobservable.
+                let current = get_border(hwnd);
+                if current != Some(saved.applied) {
+                    if let Some(color) = current {
+                        saved.color = color;
+                        saved.sampled = false;
+                    }
+                    set_border(hwnd, saved.applied);
+                }
+            } else if !self.apply(hwnd, true) {
+                return;
+            }
+            self.queue_retry(host, hwnd);
         }
         unsafe fn handle_event(&mut self, host: Hwnd, event: u32, hwnd: Hwnd) {
             if event == OBJECT_DESTROY {
                 self.saved.remove(&hwnd);
-                self.pending.retain(|&h| h != hwnd);
+                self.pending.retain(|r| r.hwnd != hwnd);
                 if self.previous == hwnd { self.previous = 0; }
                 return;
             }
@@ -258,11 +323,9 @@ mod win {
             if event == FOREGROUND {
                 let old = self.previous;
                 self.previous = hwnd;
-                if old != 0 && old != hwnd && self.apply(old) {
-                    self.queue_retry(host, old);
-                }
+                if old != 0 && old != hwnd { self.on_change(host, old); }
             }
-            if self.apply(hwnd) { self.queue_retry(host, hwnd); }
+            self.on_change(host, hwnd);
         }
         unsafe fn reconcile(&mut self) {
             if !self.enabled { return; }
@@ -279,18 +342,25 @@ mod win {
         }
         unsafe fn flush(&mut self, host: Hwnd) {
             KillTimer(host, TIMER);
-            self.timer = false;
+            self.timer = None;
             if !self.enabled { return; }
-            for index in 0..self.pending.len() {
-                self.apply(self.pending[index]);
+            let now = Instant::now();
+            for index in (0..self.pending.len()).rev() {
+                let retry = &mut self.pending[index];
+                if retry.deadline() > now { continue; }
+                let hwnd = retry.hwnd;
+                let more = retry.advance(now);
+                if !self.apply(hwnd, more) || !more {
+                    self.pending.swap_remove(index);
+                }
             }
-            self.pending.clear();
+            self.arm(host);
         }
         unsafe fn restore(&mut self, host: Hwnd) {
             self.enabled = false;
             KillTimer(host, TIMER);
             KillTimer(host, RECONCILE_TIMER);
-            self.timer = false;
+            self.timer = None;
             self.pending.clear();
             self.previous = 0;
             for (hwnd, saved) in self.saved.drain() {
@@ -323,7 +393,7 @@ mod win {
         identity(hwnd).filter(|id| id.pid != GetCurrentProcessId())
     }
     unsafe extern "system" fn apply_window(hwnd: Hwnd, data: Lparam) -> Bool {
-        (*(data as *mut State)).apply(hwnd);
+        (*(data as *mut State)).apply(hwnd, false);
         1
     }
     unsafe extern "system" fn event_proc(_: Handle, event: u32, hwnd: Hwnd, object: i32, child: i32, _: u32, _: u32) {
@@ -512,7 +582,8 @@ mod win {
         if host == 0 { CloseHandle(mutex); error("Could not create the control window."); return 1; }
         HOST.store(host, Ordering::Relaxed);
         let mut ok = true;
-        for event in [FOREGROUND, MINIMIZE_END, MOVESIZE_END, OBJECT_CREATE, OBJECT_DESTROY, OBJECT_SHOW, OBJECT_STATECHANGE, OBJECT_UNCLOAKED] {
+        for event in [FOREGROUND, MINIMIZE_START, MINIMIZE_END, MOVESIZE_START, MOVESIZE_END,
+                      OBJECT_CREATE, OBJECT_DESTROY, OBJECT_SHOW, OBJECT_STATECHANGE, OBJECT_UNCLOAKED] {
             // WINEVENT_OUTOFCONTEXT (0) | WINEVENT_SKIPOWNPROCESS (2).
             let hook = SetWinEventHook(event, event, 0, Some(event_proc), 0, 0, 2);
             if hook == 0 { ok = false; break; }
