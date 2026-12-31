@@ -25,6 +25,7 @@ fn main() {
 
 #[cfg(all(windows, target_pointer_width = "64"))]
 mod win {
+    mod border;
     mod menu;
     mod startup;
     use super::eligible_style;
@@ -137,9 +138,7 @@ mod win {
 
     const CLASS: &str = "InvisibleBorders_Rust_Host_v1";
     const MUTEX: &str = "Local\\InvisibleBorders_Rust_v1";
-    const NONE: u32 = 0xFFFF_FFFE;
-    const DEFAULT: u32 = 0xFFFF_FFFF;
-    const BORDER: u32 = 34;
+    use border::{get_border, set_border, DEFAULT, NONE};
     const WM_NULL: u32 = 0;
     const WM_CLOSE: u32 = 0x0010;
     const WM_DESTROY: u32 = 0x0002;
@@ -187,7 +186,7 @@ mod win {
     #[derive(Clone, Copy, PartialEq, Eq)]
     struct Identity { pid: u32, tid: u32 }
     #[derive(Clone, Copy)]
-    struct Saved { identity: Identity, color: u32 }
+    struct Saved { identity: Identity, color: u32, sampled: bool }
 
     struct State {
         enabled: bool,
@@ -208,13 +207,23 @@ mod win {
             if self.saved.get(&hwnd).map(|x| x.identity != id).unwrap_or(false) {
                 self.saved.remove(&hwnd);
             }
-            let before = get_border(hwnd);
-            if before == Some(NONE) { return true; }
-            // Preserve the last observable non-invisible color. If DWM does not
-            // expose a readable color on this build, restore its default instead.
-            let old = before.or_else(|| self.saved.get(&hwnd).map(|x| x.color)).unwrap_or(DEFAULT);
+            let (color, sampled) = match get_border(hwnd) {
+                Some(NONE) => return true,
+                Some(color) => (color, false),
+                None => {
+                    // A nonuniform frame can be the result of our own previous
+                    // write. Only a new solid color can replace the saved value.
+                    let Some(mut color) = border::visible_color(hwnd) else { return true; };
+                    if color == DEFAULT {
+                        if let Some(saved) = self.saved.get(&hwnd) {
+                            color = saved.color;
+                        }
+                    }
+                    (color, true)
+                }
+            };
             if set_border(hwnd, NONE) {
-                self.saved.insert(hwnd, Saved { identity: id, color: old });
+                self.saved.insert(hwnd, Saved { identity: id, color, sampled });
             }
             true
         }
@@ -277,6 +286,9 @@ mod win {
                 if identity(hwnd) != Some(saved.identity) { continue; }
                 // Do not overwrite an explicit color another app has since set.
                 if get_border(hwnd).map(|c| c != NONE).unwrap_or(false) { continue; }
+                if saved.sampled && border::visible_color(hwnd).is_some_and(|c| c != DEFAULT) {
+                    continue;
+                }
                 set_border(hwnd, saved.color);
             }
         }
@@ -298,14 +310,6 @@ mod win {
         if hwnd == 0 || GetAncestor(hwnd, 2) != hwnd ||
             !eligible_style(GetWindowLongPtrW(hwnd, -16) as u32) { return None; }
         identity(hwnd).filter(|id| id.pid != GetCurrentProcessId())
-    }
-    unsafe fn get_border(hwnd: Hwnd) -> Option<u32> {
-        let mut value = DEFAULT;
-        let hr = DwmGetWindowAttribute(hwnd, BORDER, (&mut value as *mut u32).cast(), 4);
-        if hr >= 0 { Some(value) } else { None }
-    }
-    unsafe fn set_border(hwnd: Hwnd, value: u32) -> bool {
-        DwmSetWindowAttribute(hwnd, BORDER, (&value as *const u32).cast(), 4) >= 0
     }
     unsafe extern "system" fn apply_window(hwnd: Hwnd, data: Lparam) -> Bool {
         (*(data as *mut State)).apply(hwnd);
