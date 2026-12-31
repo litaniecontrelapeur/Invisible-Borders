@@ -186,7 +186,7 @@ mod win {
     #[derive(Clone, Copy, PartialEq, Eq)]
     struct Identity { pid: u32, tid: u32 }
     #[derive(Clone, Copy)]
-    struct Saved { identity: Identity, color: u32, sampled: bool }
+    struct Saved { identity: Identity, color: u32, sampled: bool, applied: u32 }
 
     struct State {
         enabled: bool,
@@ -207,23 +207,34 @@ mod win {
             if self.saved.get(&hwnd).map(|x| x.identity != id).unwrap_or(false) {
                 self.saved.remove(&hwnd);
             }
-            let (color, sampled) = match get_border(hwnd) {
+            let current = get_border(hwnd);
+            if let Some(saved) = self.saved.get_mut(&hwnd) {
+                if current.is_none() || current == Some(saved.applied) {
+                    let Some(target) = border::top_match(hwnd, saved.applied) else { return true; };
+                    if current.is_none() {
+                        if let Some(color) = border::visible_color(hwnd) {
+                            if color != DEFAULT && color != saved.applied {
+                                saved.color = color;
+                            }
+                        }
+                    }
+                    if current != Some(target) && set_border(hwnd, target) {
+                        saved.applied = target;
+                    }
+                    return true;
+                }
+                self.saved.remove(&hwnd);
+            }
+            let (color, sampled) = match current {
                 Some(NONE) => return true,
                 Some(color) => (color, false),
                 None => {
-                    // A nonuniform frame can be the result of our own previous
-                    // write. Only a new solid color can replace the saved value.
-                    let Some(mut color) = border::visible_color(hwnd) else { return true; };
-                    if color == DEFAULT {
-                        if let Some(saved) = self.saved.get(&hwnd) {
-                            color = saved.color;
-                        }
-                    }
+                    let Some(color) = border::visible_color(hwnd) else { return true; };
                     (color, true)
                 }
             };
             if set_border(hwnd, NONE) {
-                self.saved.insert(hwnd, Saved { identity: id, color, sampled });
+                self.saved.insert(hwnd, Saved { identity: id, color, sampled, applied: NONE });
             }
             true
         }
@@ -285,8 +296,8 @@ mod win {
             for (hwnd, saved) in self.saved.drain() {
                 if identity(hwnd) != Some(saved.identity) { continue; }
                 // Do not overwrite an explicit color another app has since set.
-                if get_border(hwnd).map(|c| c != NONE).unwrap_or(false) { continue; }
-                if saved.sampled && border::visible_color(hwnd).is_some_and(|c| c != DEFAULT) {
+                if get_border(hwnd).is_some_and(|c| c != saved.applied) { continue; }
+                if saved.sampled && border::visible_color(hwnd).is_some_and(|c| c != DEFAULT && c != saved.applied) {
                     continue;
                 }
                 set_border(hwnd, saved.color);

@@ -46,9 +46,7 @@ pub unsafe fn set_border(hwnd: Hwnd, color: u32) -> bool {
     DwmSetWindowAttribute(hwnd, BORDER, (&color as *const u32).cast(), 4) >= 0
 }
 
-// DWM exposes the frame geometry even when the color is write-only. Sample
-// only the outer edge. Never save a screenshot or read the client area.
-pub unsafe fn visible_color(hwnd: Hwnd) -> Option<u32> {
+unsafe fn geometry(hwnd: Hwnd) -> Option<(Rect, i32)> {
     if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 || IsZoomed(hwnd) != 0 ||
         attribute::<u32>(hwnd, CLOAKED)? != 0 {
         return None;
@@ -57,9 +55,17 @@ pub unsafe fn visible_color(hwnd: Hwnd) -> Option<u32> {
     let thickness = attribute::<u32>(hwnd, FRAME_THICKNESS)? as i32;
     let width = rect.right - rect.left;
     let height = rect.bottom - rect.top;
-    if thickness <= 0 || width <= 2 * thickness || height <= 2 * thickness {
+    if !(0..=16).contains(&thickness) || width <= 2 * thickness || height <= 2 * thickness {
         return None;
     }
+    Some((rect, thickness))
+}
+
+pub unsafe fn visible_color(hwnd: Hwnd) -> Option<u32> {
+    let (rect, thickness) = geometry(hwnd)?;
+    if thickness == 0 { return None; }
+    let width = rect.right - rect.left;
+    let height = rect.bottom - rect.top;
     let x = rect.left + width / 2;
     let y = rect.top + height / 2;
     let inset = thickness / 2;
@@ -69,6 +75,10 @@ pub unsafe fn visible_color(hwnd: Hwnd) -> Option<u32> {
         Point { x, y: rect.top + inset },
         Point { x, y: rect.bottom - 1 - inset },
     ];
+    frame_color(pixels(hwnd, points)?)
+}
+
+unsafe fn pixels<const N: usize>(hwnd: Hwnd, points: [Point; N]) -> Option<[u32; N]> {
     // An overlap, off-screen edge or transparent window makes the sample unsafe.
     if points.iter().any(|&pt| super::GetAncestor(WindowFromPoint(pt), 2) != hwnd) {
         return None;
@@ -77,7 +87,35 @@ pub unsafe fn visible_color(hwnd: Hwnd) -> Option<u32> {
     if dc == 0 { return None; }
     let colors = points.map(|pt| GetPixel(dc, pt.x, pt.y));
     ReleaseDC(0, dc);
-    frame_color(colors)
+    (!colors.contains(&u32::MAX)).then_some(colors)
+}
+
+// Probe on a later event, after DWM has had time to compose the hidden frame.
+pub unsafe fn top_match(hwnd: Hwnd, previous: u32) -> Option<u32> {
+    let (rect, thickness) = geometry(hwnd)?;
+    let width = rect.right - rect.left;
+    let depth = thickness.max(1);
+    if width < 120 || rect.bottom - rect.top < depth + 8 { return None; }
+    let points = std::array::from_fn::<_, 9, _>(|i| Point {
+        x: rect.left + width * (3 + (i % 3) as i32) / 8,
+        y: rect.top + [0, depth, depth + 2][i / 3],
+    });
+    Some(match_line(pixels(hwnd, points)?, previous))
+}
+
+fn match_line(samples: [u32; 9], previous: u32) -> u32 {
+    let edge = samples[0];
+    let bar = samples[3];
+    if !samples[..3].iter().all(|&c| c == edge)
+        || !samples[3..].iter().all(|&c| c == bar) {
+        return NONE;
+    }
+    let brightness = |c: u32| (c & 255) * 30 + ((c >> 8) & 255) * 59 + (c >> 16) * 11;
+    if edge == previous || brightness(edge).abs_diff(brightness(bar)) >= 9600 {
+        bar
+    } else {
+        NONE
+    }
 }
 
 fn frame_color(colors: [u32; 4]) -> Option<u32> {
@@ -94,6 +132,19 @@ fn frame_color(colors: [u32; 4]) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matches_contrasting_lines_and_keeps_a_successful_match() {
+        for (edge, bar) in [(0xffffff, 0x242528), (0x101010, 0xeeeeee)] {
+            let mut samples = [bar; 9];
+            samples[..3].fill(edge);
+            assert_eq!(match_line(samples, NONE), bar);
+            assert_eq!(match_line([bar; 9], bar), bar);
+            samples[5] ^= 1;
+            assert_eq!(match_line(samples, NONE), NONE);
+        }
+        assert_eq!(match_line([0x222222; 9], NONE), NONE);
+    }
 
     #[test]
     fn solid_border_retains_its_exact_color() {
