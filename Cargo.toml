@@ -1,0 +1,16 @@
+[package]
+name = "invisible-borders"
+version = "0.1.1"
+edition = "2021"
+rust-version = "1.74"
+
+[[bin]]
+name = "InvisibleBorders"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

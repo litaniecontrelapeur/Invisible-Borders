@@ -1,0 +1,39 @@
+name: Build Invisible Borders for Windows
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+permissions:
+  contents: read
+jobs:
+  windows-x64:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    env:
+      RUSTFLAGS: '-C target-feature=+crt-static'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Rust MSVC
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+          rustup override set stable-x86_64-pc-windows-msvc
+          rustc --version
+      - name: Run unit tests
+        run: cargo test --locked --offline --target x86_64-pc-windows-msvc
+      - name: Build optimized standalone executable
+        run: cargo build --release --locked --offline --target x86_64-pc-windows-msvc
+      - name: Prepare portable distribution
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/InvisibleBorders.exe dist/
+          Copy-Item -Path Install.cmd,Install.ps1,Uninstall.cmd,Uninstall.ps1,README.md -Destination dist/
+          $hash = (Get-FileHash dist/InvisibleBorders.exe -Algorithm SHA256).Hash.ToLower()
+          Set-Content -Path dist/SHA256.txt -Value "$hash  InvisibleBorders.exe" -Encoding ascii
+      - name: Upload Windows x64 package
+        uses: actions/upload-artifact@v4
+        with:
+          name: InvisibleBorders-Windows-x64
+          path: dist/
+          if-no-files-found: error
