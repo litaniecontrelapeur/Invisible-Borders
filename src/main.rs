@@ -159,6 +159,7 @@ mod win {
     const OBJECT_DESTROY: u32 = 0x8001;
     const OBJECT_SHOW: u32 = 0x8002;
     const OBJECT_STATECHANGE: u32 = 0x800A;
+    const OBJECT_LOCATIONCHANGE: u32 = 0x800B;
     const OBJECT_UNCLOAKED: u32 = 0x8018;
     const MOVESIZE_START: u32 = 0x000A;
     const MOVESIZE_END: u32 = 0x000B;
@@ -214,10 +215,51 @@ mod win {
     #[derive(Clone, Copy)]
     struct Saved { identity: Identity, color: u32, sampled: bool, applied: u32 }
 
+    #[derive(Default)]
+    struct Motion {
+        last: Option<(Hwnd, Instant)>,
+        probe: Option<(Hwnd, Instant)>,
+    }
+    impl Motion {
+        fn active(&self, hwnd: Hwnd, now: Instant) -> bool {
+            self.last.is_some_and(|(h, t)| h == hwnd && now.duration_since(t) < Duration::from_millis(250))
+        }
+        fn update(&mut self, hwnd: Hwnd, now: Instant) -> bool {
+            if self.last.is_some_and(|(h, t)| h == hwnd && now.duration_since(t) < Duration::from_millis(15)) {
+                return false;
+            }
+            self.last = Some((hwnd, now));
+            true
+        }
+        fn needs_probe(&mut self, hwnd: Hwnd, now: Instant) -> bool {
+            if self.probe.is_some_and(|(h, t)| h == hwnd && now.duration_since(t) < Duration::from_millis(80)) {
+                return false;
+            }
+            self.probe = Some((hwnd, now));
+            true
+        }
+    }
+
+    #[test]
+    fn motion_coalesces_events_and_expires_without_an_end_event() {
+        let mut motion = Motion::default();
+        let start = Instant::now();
+        assert!(motion.update(1, start));
+        assert!(motion.needs_probe(1, start));
+        assert!(!motion.needs_probe(1, start + Duration::from_millis(79)));
+        assert!(motion.needs_probe(1, start + Duration::from_millis(80)));
+        assert!(!motion.update(1, start + Duration::from_millis(5)));
+        assert!(motion.update(1, start + Duration::from_millis(16)));
+        assert!(motion.active(1, start + Duration::from_millis(255)));
+        assert!(!motion.active(2, start + Duration::from_millis(255)));
+        assert!(!motion.active(1, start + Duration::from_millis(266)));
+    }
+
     struct State {
         enabled: bool,
         saved: HashMap<Hwnd, Saved>,
         pending: Vec<Retry>,
+        motion: Motion,
         hooks: Vec<Handle>,
         timer: Option<Instant>,
         previous: Hwnd,
@@ -226,7 +268,7 @@ mod win {
     impl State {
         fn new() -> Self {
             Self { enabled: true, saved: HashMap::new(), pending: Vec::new(),
-                hooks: Vec::new(), timer: None, previous: 0, tray_retries: 0 }
+                motion: Motion::default(), hooks: Vec::new(), timer: None, previous: 0, tray_retries: 0 }
         }
         // Return whether a later frame may still need correction.
         unsafe fn apply(&mut self, hwnd: Hwnd, transient: bool) -> bool {
@@ -236,6 +278,10 @@ mod win {
             }
             let current = get_border(hwnd);
             if let Some(saved) = self.saved.get_mut(&hwnd) {
+                // Screen coordinates can lag the compositor during a drag.
+                if saved.applied != NONE && self.motion.active(hwnd, Instant::now()) {
+                    return false;
+                }
                 if current.is_none() || current == Some(saved.applied) {
                     let Some(target) = border::top_match(hwnd, saved.applied) else { return true; };
                     if transient {
@@ -314,12 +360,40 @@ mod win {
         }
         unsafe fn handle_event(&mut self, host: Hwnd, event: u32, hwnd: Hwnd) {
             if event == OBJECT_DESTROY {
+                if self.motion.last.map(|m| m.0) == Some(hwnd) { self.motion = Motion::default(); }
                 self.saved.remove(&hwnd);
                 self.pending.retain(|r| r.hwnd != hwnd);
                 if self.previous == hwnd { self.previous = 0; }
                 return;
             }
             if !self.enabled { return; }
+            if matches!(event, OBJECT_LOCATIONCHANGE | MOVESIZE_START | MOVESIZE_END) {
+                let now = Instant::now();
+                let first = !self.motion.active(hwnd, now);
+                if !self.motion.update(hwnd, now) && event == OBJECT_LOCATIONCHANGE { return; }
+                if let Some(saved) = self.saved.get_mut(&hwnd) {
+                    if identity(hwnd) != Some(saved.identity) { return; }
+                    // Some windows reset the frame on every position change.
+                    // Reassert the cached color without sampling the desktop.
+                    if saved.applied != NONE {
+                        if let Some(color) = get_border(hwnd) {
+                            if color != saved.applied && color != NONE {
+                                saved.color = color;
+                                saved.sampled = false;
+                            }
+                        }
+                        set_border(hwnd, saved.applied);
+                        if event == MOVESIZE_END { self.queue_retry(host, hwnd); }
+                        return;
+                    }
+                }
+                if event == OBJECT_LOCATIONCHANGE && !first {
+                    if self.motion.needs_probe(hwnd, now) && !self.pending.iter().any(|r| r.hwnd == hwnd) {
+                        self.apply(hwnd, true);
+                    }
+                    return;
+                }
+            }
             if event == FOREGROUND {
                 let old = self.previous;
                 self.previous = hwnd;
@@ -362,6 +436,7 @@ mod win {
             KillTimer(host, RECONCILE_TIMER);
             self.timer = None;
             self.pending.clear();
+            self.motion = Motion::default();
             self.previous = 0;
             for (hwnd, saved) in self.saved.drain() {
                 if identity(hwnd) != Some(saved.identity) { continue; }
@@ -398,6 +473,7 @@ mod win {
     }
     unsafe extern "system" fn event_proc(_: Handle, event: u32, hwnd: Hwnd, object: i32, child: i32, _: u32, _: u32) {
         if hwnd == 0 || object != 0 || child != 0 { return; }
+        if event == OBJECT_LOCATIONCHANGE && hwnd != GetForegroundWindow() { return; }
         let host = HOST.load(Ordering::Relaxed);
         if host != 0 && (event == OBJECT_DESTROY || eligible(hwnd).is_some()) {
             PostMessageW(host, WM_APP_EVENT, event as usize, hwnd);
@@ -583,7 +659,8 @@ mod win {
         HOST.store(host, Ordering::Relaxed);
         let mut ok = true;
         for event in [FOREGROUND, MINIMIZE_START, MINIMIZE_END, MOVESIZE_START, MOVESIZE_END,
-                      OBJECT_CREATE, OBJECT_DESTROY, OBJECT_SHOW, OBJECT_STATECHANGE, OBJECT_UNCLOAKED] {
+                      OBJECT_CREATE, OBJECT_DESTROY, OBJECT_SHOW, OBJECT_STATECHANGE,
+                      OBJECT_LOCATIONCHANGE, OBJECT_UNCLOAKED] {
             // WINEVENT_OUTOFCONTEXT (0) | WINEVENT_SKIPOWNPROCESS (2).
             let hook = SetWinEventHook(event, event, 0, Some(event_proc), 0, 0, 2);
             if hook == 0 { ok = false; break; }

@@ -8,7 +8,7 @@ Invisible Borders is a Windows 11 utility that hides window borders drawn by the
 2. Extract the archive and disable any other utilities that modify window borders.
 3. Double-click `Install.cmd`. The installer copies the app to `%LOCALAPPDATA%\InvisibleBorders` and starts it for your account.
 
-The executable is unsigned. Each release includes a SHA-256 checksum for the ZIP.
+Each release includes a SHA-256 checksum for the ZIP. Packages may be unsigned. To check the publisher of a signed executable, open its properties and select **Digital Signatures**.
 
 ## Using Invisible Borders
 
@@ -54,6 +54,10 @@ cargo build --release --locked --offline
 ```
 
 The compiled executable is available at `target\release\InvisibleBorders.exe`.
+
+## Packaging and code signing
+
+Run `./Package.ps1` in PowerShell after building to create a ZIP and its SHA-256 checksum in `target`. To sign the executable and PowerShell scripts, pass `-Thumbprint` followed by the thumbprint of a trusted code signing certificate in the current user or local machine personal store. The private key must be accessible. The script verifies each signature and timestamp before packaging. Without a certificate selection, the default build is unsigned.
 
 ## References
 
