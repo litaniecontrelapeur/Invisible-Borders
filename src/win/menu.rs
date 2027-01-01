@@ -121,6 +121,7 @@ thread_local! {
 
 fn label(id: i32, enabled: bool) -> &'static str {
     match id {
+        super::CMD_OPEN => "Open dashboard",
         CMD_TOGGLE if enabled => "Pause and restore borders",
         CMD_TOGGLE => "Enable invisible borders",
         CMD_REFRESH => "Reapply invisible borders",
@@ -150,7 +151,7 @@ unsafe fn style(host: Hwnd, pt: Point, enabled: bool, startup: bool) -> Option<S
     let old = SelectObject(dc, font);
     let mut extent = Point { x: 0, y: 0 };
     let mut width = 0;
-    for id in [CMD_TOGGLE, CMD_REFRESH, CMD_STARTUP, CMD_EXIT] {
+    for id in [super::CMD_OPEN, CMD_TOGGLE, CMD_REFRESH, CMD_STARTUP, CMD_EXIT] {
         let text = wide(label(id, enabled));
         GetTextExtentPoint32W(dc, text.as_ptr(), text.len() as i32 - 1, &mut extent);
         width = width.max(extent.x);
@@ -199,7 +200,7 @@ pub unsafe fn track(host: Hwnd, enabled: bool) -> i32 {
         };
         SetMenuInfo(menu, &info);
     }
-    for id in [CMD_TOGGLE, CMD_REFRESH, CMD_STARTUP, 0, CMD_EXIT] {
+    for id in [super::CMD_OPEN, CMD_TOGGLE, CMD_REFRESH, CMD_STARTUP, 0, CMD_EXIT] {
         let disabled = id == CMD_REFRESH && !enabled;
         if id == 0 && style.is_none() {
             super::AppendMenuW(menu, 0x0800, 0, null());

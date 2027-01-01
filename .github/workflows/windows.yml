@@ -30,15 +30,15 @@ jobs:
           if ($project.version -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected a stable version' }
           "version=$($project.version)" >> $env:GITHUB_OUTPUT
       - name: Run unit tests
-        run: cargo test --locked --offline --target x86_64-pc-windows-msvc
+        run: cargo test --locked --target x86_64-pc-windows-msvc
       - name: Build optimized standalone executable
-        run: cargo build --release --locked --offline --target x86_64-pc-windows-msvc
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
       - name: Prepare portable distribution
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path dist -Force | Out-Null
           Copy-Item target/x86_64-pc-windows-msvc/release/InvisibleBorders.exe dist/
-          Copy-Item -Path Install.cmd,Install.ps1,Uninstall.cmd,Uninstall.ps1,README.md -Destination dist/
+          Copy-Item -Path Install.cmd,Install.ps1,Uninstall.cmd,Uninstall.ps1,README.md,OCTICONS-LICENSE.txt -Destination dist/
           $hash = (Get-FileHash dist/InvisibleBorders.exe -Algorithm SHA256).Hash.ToLower()
           Set-Content -Path dist/SHA256.txt -Value "$hash  InvisibleBorders.exe" -Encoding ascii
       - name: Upload Windows x64 package

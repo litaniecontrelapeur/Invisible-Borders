@@ -32,7 +32,7 @@ unsafe fn enable() -> bool {
     let Ok(exe) = std::env::current_exe() else { return false; };
     let mut command = vec![b'"' as u16];
     command.extend(exe.as_os_str().encode_wide());
-    command.extend([b'"' as u16, 0]);
+    command.extend("\" --background\0".encode_utf16());
     // The Run key supports command lines of up to 260 characters.
     if command.len() > 261 { return false; }
     let path = wide(RUN);

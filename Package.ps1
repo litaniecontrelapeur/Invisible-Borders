@@ -7,7 +7,7 @@ $ErrorActionPreference = 'Stop'
 $version = (Select-String -LiteralPath "$PSScriptRoot\Cargo.toml" -Pattern '^version = "([0-9.]+)"').Matches[0].Groups[1].Value
 $folder = Join-Path $PSScriptRoot 'target\package'
 $archive = Join-Path $PSScriptRoot "target\InvisibleBorders-v$version-Windows-x64.zip"
-$files = @('Install.cmd','Uninstall.cmd','Install.ps1','Uninstall.ps1','README.md')
+$files = @('Install.cmd','Uninstall.cmd','Install.ps1','Uninstall.ps1','README.md','OCTICONS-LICENSE.txt')
 if ($Thumbprint) {
     if ($Thumbprint -notmatch '^[0-9a-f]{40}$') { throw 'Invalid certificate thumbprint.' }
     $cert = Get-ChildItem Cert:\CurrentUser\My,Cert:\LocalMachine\My -CodeSigningCert |

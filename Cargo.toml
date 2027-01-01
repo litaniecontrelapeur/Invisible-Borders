@@ -1,16 +1,23 @@
 [package]
 name = "invisible-borders"
-version = "0.6.0"
+version = "1.0.0"
 edition = "2021"
-rust-version = "1.74"
+rust-version = "1.88"
 
 [[bin]]
 name = "InvisibleBorders"
 path = "src/main.rs"
 
+[dependencies]
+ab_glyph_rasterizer = "0.1.10"
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
+raw-window-handle = "0.6"
+winapi = { version = "0.3", features = ["shobjidl_core","combaseapi","wtypesbase"] }
+windows-sys = { version = "0.61", features = ["Win32_System_Diagnostics_ToolHelp", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_System_SystemInformation","Win32_UI_Shell","Win32_UI_Controls","Win32_UI_HiDpi","Win32_UI_Accessibility","Win32_System_Registry","Win32_UI_WindowsAndMessaging","Win32_Graphics_Gdi","Win32_System_LibraryLoader"] }
+
 [profile.release]
 opt-level = "s"
-lto = true
+lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"

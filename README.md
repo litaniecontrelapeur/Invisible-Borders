@@ -12,6 +12,8 @@ Each release includes a SHA-256 checksum for the ZIP. Packages may be unsigned. 
 
 ## Using Invisible Borders
 
+Open the app or left-click its tray icon to show the dashboard. The Borders and Windows cards contain all controls. Closing the panel leaves the utility running. Windows sign-in launches it silently. Theme, taskbar preferences and error logs are stored in `%LOCALAPPDATA%\InvisibleBorders\Logs`.
+
 Right-click the notification area icon to open the menu.
 
 | Menu item | Action |
@@ -44,13 +46,13 @@ Run `Uninstall.cmd` from the extracted archive or the installation folder to rem
 
 ## Building from source
 
-The project uses Rust and the Windows API with no third-party Cargo dependencies. The source supports x64 and ARM64. Release packages target x64.
+The project uses Rust and the Windows API with eframe for the dashboard. The source supports x64 and ARM64. Release packages target x64.
 
 With the Rust MSVC toolchain and Windows build tools installed, run the following commands from the project root.
 
 ```powershell
-cargo test --locked --offline
-cargo build --release --locked --offline
+cargo test --locked
+cargo build --release --locked
 ```
 
 The compiled executable is available at `target\release\InvisibleBorders.exe`.

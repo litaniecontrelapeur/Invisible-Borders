@@ -1,5 +1,12 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod activity;
+mod chrome;
+mod dashboard;
+mod icons;
+mod theme;
+mod tray;
+
 // Independent implementation of a Windows 11 DWM border utility.
 // Inspired by Bo0ii's Invisible Window Borders (Windhawk). No injected code.
 // Win32 declarations are intentionally limited to the APIs used here.
@@ -20,6 +27,10 @@ fn main() {
 
 #[cfg(all(windows, target_pointer_width = "64"))]
 fn main() {
+    if std::env::args_os().any(|a| a=="--panel") {
+        if let Err(e)=dashboard::open(){activity::log(&format!("ERROR: {e}")); }
+        return;
+    }
     std::process::exit(win::run());
 }
 
@@ -127,7 +138,7 @@ mod win {
         fn OpenProcess(access: u32, inherit: Bool, pid: u32) -> Handle;
         fn WaitForSingleObject(handle: Handle, timeout: u32) -> u32;
     }
-    #[link(name = "dwmapi")]
+    #[link(name = "dwmapi", kind = "raw-dylib")]
     extern "system" {
         fn DwmSetWindowAttribute(hwnd: Hwnd, attribute: u32, value: *const c_void, bytes: u32) -> i32;
         fn DwmGetWindowAttribute(hwnd: Hwnd, attribute: u32, value: *mut c_void, bytes: u32) -> i32;
@@ -187,6 +198,17 @@ mod win {
     const NIM_DELETE: u32 = 2;
     const WM_RBUTTONUP: u32 = 0x0205;
     const WM_LBUTTONUP: u32 = 0x0202;
+    const CMD_OPEN:i32=5;
+    const WM_CONTROL:u32=0x8004;
+    // Zero means unavailable. Bit zero marks a valid reply.
+    pub fn control(command:usize)->Option<(bool,bool,usize)> {
+        unsafe {
+            let host=FindWindowW(wide(CLASS).as_ptr(),null());
+            let mut value=0;
+            if host==0 || SendMessageTimeoutW(host,WM_CONTROL,command,0,2,1200,&mut value)==0 || value&1==0 {return None;}
+            Some((value&2!=0,value&4!=0,value>>3))
+        }
+    }
     const CMD_TOGGLE: i32 = 1;
     const CMD_REFRESH: i32 = 2;
     const CMD_EXIT: i32 = 3;
@@ -473,6 +495,8 @@ mod win {
     }
     unsafe extern "system" fn event_proc(_: Handle, event: u32, hwnd: Hwnd, object: i32, child: i32, _: u32, _: u32) {
         if hwnd == 0 || object != 0 || child != 0 { return; }
+        // Pausing drains all tracked windows. Ignore the event stream until refresh on resume.
+        if STATE.with(|s| s.try_borrow().is_ok_and(|state| !state.enabled)) { return; }
         if event == OBJECT_LOCATIONCHANGE && hwnd != GetForegroundWindow() { return; }
         let host = HOST.load(Ordering::Relaxed);
         if host != 0 && (event == OBJECT_DESTROY || eligible(hwnd).is_some()) {
@@ -543,21 +567,31 @@ mod win {
     unsafe fn popup(host: Hwnd) {
         let enabled = STATE.with(|s| s.borrow().enabled);
         let choice = menu::track(host, enabled);
+        command(host,choice);
+    }
+    unsafe fn command(host:Hwnd,choice:i32) {
+        use crate::activity::log;
         match choice {
+            CMD_OPEN=>crate::tray::panel(false),
             CMD_TOGGLE => {
                 STATE.with(|s| {
                     let mut s = s.borrow_mut();
                     if s.enabled { s.restore(host); } else {
-                        s.enabled = true; s.refresh(host);
-                        SetTimer(host, RECONCILE_TIMER, RECONCILE_MS, null());
+                        if SetTimer(host, RECONCILE_TIMER, RECONCILE_MS, null()) == 0 {
+                            drop(s);
+                            error("Could not resume border monitoring.");
+                            return;
+                        }
+                        s.enabled = true;
+                        s.refresh(host);
                     }
                 });
                 let enabled = STATE.with(|s| s.borrow().enabled);
                 tray(host, NIM_MODIFY, enabled);
             }
-            CMD_REFRESH => STATE.with(|s| s.borrow_mut().refresh(host)),
+            CMD_REFRESH => {STATE.with(|s| s.borrow_mut().refresh(host));}
             CMD_STARTUP => {
-                if !startup::toggle() { error("Could not change the sign-in startup setting."); }
+                if !startup::toggle() { log("ERROR: Startup change failed");error("Could not change the sign-in startup setting."); }
             }
             CMD_EXIT => { PostMessageW(host, WM_CLOSE, 0, 0); }
             _ => {}
@@ -565,6 +599,14 @@ mod win {
     }
     unsafe extern "system" fn wnd_proc(host: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lresult {
         match msg {
+            WM_CONTROL if w<=5 => {
+                if !STATE.with(|s|s.try_borrow_mut().is_ok()){return 0;}
+                if w!=0 {command(host,w as i32);}
+                STATE.with(|s|{
+                    let state=s.borrow();
+                    1 | ((state.enabled as isize)<<1) | ((startup::enabled() as isize)<<2) | ((state.saved.len() as isize)<<3)
+                })
+            }
             menu::WM_MEASUREITEM => menu::measure(l),
             menu::WM_DRAWITEM => menu::draw(l),
             WM_APP_EVENT => { STATE.with(|s| { if let Ok(mut s) = s.try_borrow_mut() { s.handle_event(host, w as u32, l); } }); 0 }
@@ -579,7 +621,8 @@ mod win {
             }
             WM_TIMER if w == TRAY_TIMER => { KillTimer(host, TRAY_TIMER); try_tray(host); 0 }
             WM_APP_RETRY_TRAY => { try_tray(host); 0 }
-            WM_APP_TRAY if l as u32 == WM_RBUTTONUP || l as u32 == WM_LBUTTONUP => {
+            WM_APP_TRAY if l as u32 == WM_LBUTTONUP => {crate::tray::panel(false);0}
+            WM_APP_TRAY if l as u32 == WM_RBUTTONUP => {
                 if !MENU_OPEN.with(|flag| flag.replace(true)) {
                     popup(host);
                     MENU_OPEN.with(|flag| flag.set(false));
@@ -598,8 +641,17 @@ mod win {
             }
             WM_QUERYENDSESSION => 1,
             WM_ENDSESSION if w != 0 => { DestroyWindow(host); 0 }
-            WM_CLOSE => { DestroyWindow(host); 0 }
+            WM_CLOSE => {
+                // Synchronous Win32 calls can dispatch a close while DWM state is borrowed.
+                if STATE.with(|s| s.try_borrow_mut().is_ok()) {
+                    DestroyWindow(host);
+                } else {
+                    PostMessageW(host, WM_CLOSE, 0, 0);
+                }
+                0
+            }
             WM_DESTROY => {
+                crate::tray::panel(true);
                 HOST.store(0, Ordering::Relaxed);
                 STATE.with(|s| s.borrow_mut().shutdown(host));
                 tray(host, NIM_DELETE, false);
@@ -643,7 +695,12 @@ mod win {
         let mutex = CreateMutexW(null(), 0, wide(MUTEX).as_ptr());
         let last = GetLastError();
         if mutex == 0 { error("Could not initialize single-instance protection."); return 1; }
-        if last == ERROR_ALREADY_EXISTS { CloseHandle(mutex); return 0; }
+        let background=std::env::args_os().any(|a|a=="--background");
+        if last == ERROR_ALREADY_EXISTS {
+            CloseHandle(mutex);
+            if !background {control(CMD_OPEN as usize);}
+            return 0;
+        }
         SetProcessDpiAwarenessContext(-4); // Per-monitor v2
         let class_name = wide(CLASS);
         let instance = GetModuleHandleW(null());
@@ -681,6 +738,8 @@ mod win {
             error("Could not enable startup at sign-in. Check the executable path and Windows startup settings.");
         }
         try_tray(host);
+        let _=std::fs::create_dir_all(crate::activity::logs());
+        if !background {crate::tray::panel(false);}
         let mut msg: Msg = zeroed();
         let exit = loop {
             let result = GetMessageW(&mut msg, 0, 0, 0);

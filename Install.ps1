@@ -33,7 +33,7 @@ try {
     $settings = 'HKCU:\Software\InvisibleBorders'
     $disabled = (Get-ItemProperty -LiteralPath $settings -Name StartupDisabled -ErrorAction SilentlyContinue).StartupDisabled
     $command = (Get-ItemProperty -LiteralPath $run -Name InvisibleBorders -ErrorAction SilentlyContinue).InvisibleBorders
-    if ($disabled -ne 1 -and $command -ne ('"' + $exe + '"')) {
+    if ($disabled -ne 1 -and $command -ne ('"' + $exe + '" --background')) {
         throw 'The application did not register for startup at sign-in.'
     }
     # Migrate the previous version's shortcut to the app-managed Run entry.
