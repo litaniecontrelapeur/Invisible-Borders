@@ -4,6 +4,7 @@ mod activity;
 mod chrome;
 mod dashboard;
 mod icons;
+mod placement;
 mod theme;
 mod tray;
 
@@ -487,7 +488,7 @@ mod win {
     unsafe fn eligible(hwnd: Hwnd) -> Option<Identity> {
         if hwnd == 0 || GetAncestor(hwnd, 2) != hwnd ||
             !eligible_style(GetWindowLongPtrW(hwnd, -16) as u32) { return None; }
-        identity(hwnd).filter(|id| id.pid != GetCurrentProcessId())
+        identity(hwnd).filter(|id| id.pid != GetCurrentProcessId() && !crate::tray::owns_panel(id.pid))
     }
     unsafe extern "system" fn apply_window(hwnd: Hwnd, data: Lparam) -> Bool {
         (*(data as *mut State)).apply(hwnd, false);

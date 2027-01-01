@@ -12,7 +12,7 @@ Each release includes a SHA-256 checksum for the ZIP. Packages may be unsigned. 
 
 ## Using Invisible Borders
 
-Open the app or left-click its tray icon to show the dashboard. The Borders and Windows cards contain all controls. Closing the panel leaves the utility running. Windows sign-in launches it silently. Theme, taskbar preferences and error logs are stored in `%LOCALAPPDATA%\InvisibleBorders\Logs`.
+Open the app or left-click its tray icon to show the dashboard. The panel opens centered on the display under the pointer the first time. Drag the title bar to save a new position. If that display is disconnected, the panel returns to a visible display. The Borders and Windows cards contain all controls. Closing the panel leaves the utility running. Windows sign-in launches it silently. Theme, taskbar preferences and error logs are stored in `%LOCALAPPDATA%\InvisibleBorders\Logs`.
 
 Right-click the notification area icon to open the menu.
 

@@ -2,11 +2,12 @@
 use crate::theme::palette;
 use eframe::egui::{
     self, vec2, Align2, Color32, CursorIcon, FontId, Rect, ResizeDirection, Sense, Stroke,
-    StrokeKind, ViewportCommand,
+    ViewportCommand,
 };
 
-const EDGE: f32 = 5.;
-const BUTTON: f32 = 46.;
+pub const TITLE_HEIGHT: f32 = 46.;
+pub const EDGE: f32 = 5.;
+pub const BUTTON: f32 = 46.;
 const CONTROL_HEIGHT: f32 = 38.;
 
 pub fn github(ui: &mut egui::Ui, icon: &mut Option<egui::TextureHandle>) {
@@ -55,8 +56,7 @@ fn maximized(ctx: &egui::Context) -> bool {
 
 pub fn header(ui: &mut egui::Ui) {
     let p = palette(ui);
-    let full = maximized(ui.ctx());
-    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 46.), Sense::hover());
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), TITLE_HEIGHT), Sense::hover());
     let mark = Rect::from_min_size(row.min + vec2(18., 9.), vec2(28., 28.));
     let paint = ui.painter();
 
@@ -91,29 +91,9 @@ pub fn header(ui: &mut egui::Ui) {
         FontId::proportional(21.),
         p.text,
     );
-    let start = row.right() - 3. * BUTTON;
+    let start = row.right() - 2. * BUTTON;
 
-    let drag_rect = Rect::from_min_max(egui::pos2(EDGE, EDGE), egui::pos2(start, row.bottom()));
-    let drag = ui.interact(
-        drag_rect,
-        ui.id().with("move-window"),
-        Sense::click_and_drag(),
-    );
-    if drag.double_clicked() {
-        ui.ctx()
-            .send_viewport_cmd(ViewportCommand::Maximized(!full));
-    } else if drag.drag_started_by(egui::PointerButton::Primary) {
-        ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
-    }
-
-    for (n, title) in [
-        "Minimize",
-        if full { "Restore" } else { "Maximize" },
-        "Close to tray",
-    ]
-    .iter()
-    .enumerate()
-    {
+    for (n, title) in ["Minimize", "Close to tray"].iter().enumerate() {
         let rect = Rect::from_min_size(
             egui::pos2(start + n as f32 * BUTTON, row.top()),
             vec2(BUTTON, CONTROL_HEIGHT),
@@ -121,7 +101,7 @@ pub fn header(ui: &mut egui::Ui) {
         let response = ui.interact(rect, ui.id().with(("window-button", n)), Sense::click());
         response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, *title));
         let highlighted = response.hovered() || response.has_focus();
-        let close = highlighted && n == 2;
+        let close = highlighted && n == 1;
         if highlighted {
             paint.rect_filled(
                 rect,
@@ -139,25 +119,6 @@ pub fn header(ui: &mut egui::Ui) {
             0 => {
                 paint.line_segment([c - vec2(6., 0.), c + vec2(6., 0.)], stroke);
             }
-            1 if full => {
-                let back = Rect::from_center_size(c + vec2(1.5, -1.5), vec2(10., 10.));
-                paint.rect_stroke(back, 1, stroke, StrokeKind::Inside);
-                paint.rect(
-                    back.translate(vec2(-3., 3.)),
-                    1,
-                    if highlighted { p.active } else { p.base },
-                    stroke,
-                    StrokeKind::Inside,
-                );
-            }
-            1 => {
-                paint.rect_stroke(
-                    Rect::from_center_size(c, vec2(12., 12.)),
-                    1,
-                    stroke,
-                    StrokeKind::Inside,
-                );
-            }
             _ => {
                 for d in [vec2(5., 5.), vec2(5., -5.)] {
                     paint.line_segment([c - d, c + d], stroke);
@@ -167,7 +128,6 @@ pub fn header(ui: &mut egui::Ui) {
         if response.clicked() {
             ui.ctx().send_viewport_cmd(match n {
                 0 => ViewportCommand::Minimized(true),
-                1 => ViewportCommand::Maximized(!full),
                 _ => ViewportCommand::Close,
             });
         }
@@ -177,7 +137,7 @@ pub fn header(ui: &mut egui::Ui) {
 fn edge(bounds: Rect, pos: egui::Pos2) -> Option<(ResizeDirection, CursorIcon)> {
     use ResizeDirection::*;
     if !bounds.contains(pos)
-        || (pos.x >= bounds.right() - 3. * BUTTON && pos.y < bounds.top() + CONTROL_HEIGHT)
+        || (pos.x >= bounds.right() - 2. * BUTTON && pos.y < bounds.top() + CONTROL_HEIGHT)
     {
         return None;
     }
@@ -256,8 +216,7 @@ mod button_tests {
         };
         frame(vec![]);
         for (x, expected) in [
-            (665., ViewportCommand::Minimized(true)),
-            (711., ViewportCommand::Maximized(true)),
+            (711., ViewportCommand::Minimized(true)),
             (779., ViewportCommand::Close),
         ] {
             let pos = egui::pos2(x, 1.);

@@ -18,6 +18,7 @@ pub fn open() -> eframe::Result {
             .with_icon(icons::app(false))
             .with_decorations(false)
             .with_resizable(true)
+            .with_maximize_button(false)
             .with_taskbar(taskbar)
             .with_inner_size([740., DEFAULT_HEIGHT])
             .with_min_inner_size([MIN_WIDTH, DEFAULT_HEIGHT]),
@@ -27,6 +28,7 @@ pub fn open() -> eframe::Result {
         &format!("Invisible Borders {VERSION}"),
         options,
         Box::new(|cc| {
+            crate::placement::install(cc)?;
             theme::configure(&cc.egui_ctx);
             let mode = Mode::load();
             mode.apply(&cc.egui_ctx);

@@ -86,6 +86,13 @@ unsafe extern "system" fn panel_window(hwnd: HWND, data: LPARAM) -> BOOL {
     }
     1
 }
+// The dashboard is a separate process, so WINEVENT_SKIPOWNPROCESS does not cover it.
+pub fn owns_panel(pid: u32) -> bool {
+    PANEL.with(|cell| {
+        cell.try_borrow()
+            .is_ok_and(|child| child.as_ref().is_some_and(|p| p.id() == pid))
+    })
+}
 pub fn panel(close: bool) {
     let mut existing = None;
     PANEL.with(|cell| {
