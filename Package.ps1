@@ -4,7 +4,7 @@ param(
     [string]$TimestampServer = 'http://timestamp.digicert.com'
 )
 $ErrorActionPreference = 'Stop'
-$version = (Select-String -LiteralPath "$PSScriptRoot\Cargo.toml" -Pattern '^version = "([0-9.]+)"').Matches[0].Groups[1].Value
+$version = (Select-String -LiteralPath "$PSScriptRoot\Cargo.toml" -Pattern '^version = "([0-9.]+)"').Matches[0].Groups[1].Value -replace '\.0$', ''
 $folder = Join-Path $PSScriptRoot 'target\package'
 $archive = Join-Path $PSScriptRoot "target\InvisibleBorders-v$version-Windows-x64.zip"
 $files = @('Install.cmd','Uninstall.cmd','Install.ps1','Uninstall.ps1','README.md','OCTICONS-LICENSE.txt')

@@ -14,6 +14,8 @@ Each release includes a SHA-256 checksum for the ZIP. Packages may be unsigned. 
 
 Open the app or left-click its tray icon to show the dashboard. The panel opens centered on the display under the pointer the first time. Drag the title bar to save a new position. If that display is disconnected, the panel returns to a visible display. The Borders and Windows cards contain all controls. Closing the panel leaves the utility running. Windows sign-in launches it silently. Theme, taskbar preferences and error logs are stored in `%LOCALAPPDATA%\InvisibleBorders\Logs`.
 
+Turn on **Dialogs and popups** in the Windows card to include standard Windows dialogs and top-level popup windows. This setting is off by default and saved per user. Turning it off restores their original borders.
+
 Right-click the notification area icon to open the menu.
 
 | Menu item | Action |

@@ -16,9 +16,12 @@ const WS_THICKFRAME: u32 = 0x0004_0000;
 const WS_CAPTION: u32 = 0x00C0_0000;
 const WS_CHILD: u32 = 0x4000_0000;
 
-fn eligible_style(style: u32) -> bool {
-    style & WS_CHILD == 0 &&
-        (style & WS_THICKFRAME != 0 || style & WS_CAPTION == WS_CAPTION)
+const WS_POPUP: u32 = 0x8000_0000;
+
+fn eligible_style(style: u32, dialog: bool, popups: bool) -> bool {
+    if style & WS_CHILD != 0 { return false; }
+    if dialog || style & WS_POPUP != 0 { return popups; }
+    style & WS_THICKFRAME != 0 || style & WS_CAPTION == WS_CAPTION
 }
 
 #[cfg(not(all(windows, target_pointer_width = "64")))]
@@ -100,6 +103,7 @@ mod win {
         fn SendMessageTimeoutW(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam,
             flags: u32, timeout: u32, result: *mut usize) -> Lresult;
         fn EnumWindows(proc: Option<EnumProc>, data: Lparam) -> Bool;
+        fn GetClassNameW(hwnd: Hwnd, name: *mut u16, capacity: i32) -> i32;
         fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
         fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
         fn GetAncestor(hwnd: Hwnd, flag: u32) -> Hwnd;
@@ -199,15 +203,16 @@ mod win {
     const NIM_DELETE: u32 = 2;
     const WM_RBUTTONUP: u32 = 0x0205;
     const WM_LBUTTONUP: u32 = 0x0202;
+    const CMD_POPUPS: i32 = 6;
     const CMD_OPEN:i32=5;
     const WM_CONTROL:u32=0x8004;
     // Zero means unavailable. Bit zero marks a valid reply.
-    pub fn control(command:usize)->Option<(bool,bool,usize)> {
+    pub fn control(command:usize)->Option<(bool,bool,bool,usize)> {
         unsafe {
             let host=FindWindowW(wide(CLASS).as_ptr(),null());
             let mut value=0;
             if host==0 || SendMessageTimeoutW(host,WM_CONTROL,command,0,2,1200,&mut value)==0 || value&1==0 {return None;}
-            Some((value&2!=0,value&4!=0,value>>3))
+            Some((value&2!=0,value&4!=0,value&8!=0,value>>4))
         }
     }
     const CMD_TOGGLE: i32 = 1;
@@ -280,6 +285,7 @@ mod win {
 
     struct State {
         enabled: bool,
+        popups: bool,
         saved: HashMap<Hwnd, Saved>,
         pending: Vec<Retry>,
         motion: Motion,
@@ -290,16 +296,28 @@ mod win {
     }
     impl State {
         fn new() -> Self {
-            Self { enabled: true, saved: HashMap::new(), pending: Vec::new(),
+            Self { enabled: true, popups: unsafe { startup::popups() }, saved: HashMap::new(), pending: Vec::new(),
                 motion: Motion::default(), hooks: Vec::new(), timer: None, previous: 0, tray_retries: 0 }
         }
         // Return whether a later frame may still need correction.
         unsafe fn apply(&mut self, hwnd: Hwnd, transient: bool) -> bool {
-            let Some(id) = eligible(hwnd) else { return false; };
+            let Some(id) = eligible(hwnd, self.popups) else { return false; };
             if self.saved.get(&hwnd).map(|x| x.identity != id).unwrap_or(false) {
                 self.saved.remove(&hwnd);
             }
             let current = get_border(hwnd);
+            // Open With exposes a white strip when DWM hides the frame.
+            // Match the surface directly, including on the first visible frame.
+            if self.popups && class_is(hwnd, "Open With") {
+                let Some(target) = border::dialog_surface(hwnd) else { return true; };
+                if set_border(hwnd, target) {
+                    let saved = self.saved.entry(hwnd).or_insert(Saved {
+                        identity: id, color: current.unwrap_or(DEFAULT), sampled: false, applied: target,
+                    });
+                    saved.applied = target;
+                }
+                return true;
+            }
             if let Some(saved) = self.saved.get_mut(&hwnd) {
                 // Screen coordinates can lag the compositor during a drag.
                 if saved.applied != NONE && self.motion.active(hwnd, Instant::now()) {
@@ -326,7 +344,14 @@ mod win {
                 self.saved.remove(&hwnd);
             }
             let (color, sampled) = match current {
-                Some(NONE) => return false,
+                Some(NONE) => {
+                    // A hidden DWM frame can still leave a contrasting top pixel.
+                    let target = border::top_match(hwnd, NONE).unwrap_or(NONE);
+                    if target != NONE && set_border(hwnd, target) {
+                        self.saved.insert(hwnd, Saved { identity: id, color: NONE, sampled: false, applied: target });
+                    }
+                    return true;
+                }
                 Some(color) => (color, false),
                 None => {
                     let Some(color) = border::visible_color(hwnd) else { return true; };
@@ -362,7 +387,7 @@ mod win {
             // Coalesce repeated notifications before the first scheduled check.
             if self.pending.iter().any(|r| r.hwnd == hwnd && r.step == 0)
                 && self.saved.contains_key(&hwnd) { return; }
-            let Some(id) = eligible(hwnd) else { return; };
+            let Some(id) = eligible(hwnd, self.popups) else { return; };
             if self.saved.get(&hwnd).is_some_and(|s| id != s.identity) {
                 self.saved.remove(&hwnd);
             }
@@ -435,7 +460,7 @@ mod win {
             self.reconcile();
             let fg = GetForegroundWindow();
             self.previous = fg;
-            if eligible(fg).is_some() { self.queue_retry(host, fg); }
+            if eligible(fg, self.popups).is_some() { self.queue_retry(host, fg); }
         }
         unsafe fn flush(&mut self, host: Hwnd) {
             KillTimer(host, TIMER);
@@ -461,7 +486,10 @@ mod win {
             self.pending.clear();
             self.motion = Motion::default();
             self.previous = 0;
-            for (hwnd, saved) in self.saved.drain() {
+            self.restore_matching(|_| true);
+        }
+        unsafe fn restore_matching(&mut self, mut matches: impl FnMut(Hwnd) -> bool) {
+            for (hwnd, saved) in self.saved.extract_if(|&h, _| matches(h)) {
                 if identity(hwnd) != Some(saved.identity) { continue; }
                 // Do not overwrite an explicit color another app has since set.
                 if get_border(hwnd).is_some_and(|c| c != saved.applied) { continue; }
@@ -485,9 +513,17 @@ mod win {
         let tid = GetWindowThreadProcessId(hwnd, &mut pid);
         if tid == 0 || pid == 0 { None } else { Some(Identity { pid, tid }) }
     }
-    unsafe fn eligible(hwnd: Hwnd) -> Option<Identity> {
+    unsafe fn is_dialog(hwnd: Hwnd) -> bool {
+        class_is(hwnd, "#32770") || class_is(hwnd, "Open With")
+    }
+    unsafe fn class_is(hwnd: Hwnd, expected: &str) -> bool {
+        let mut name = [0u16; 32];
+        let len = GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32);
+        len > 0 && name[..len as usize].iter().copied().eq(expected.encode_utf16())
+    }
+    unsafe fn eligible(hwnd: Hwnd, popups: bool) -> Option<Identity> {
         if hwnd == 0 || GetAncestor(hwnd, 2) != hwnd ||
-            !eligible_style(GetWindowLongPtrW(hwnd, -16) as u32) { return None; }
+            !eligible_style(GetWindowLongPtrW(hwnd, -16) as u32, is_dialog(hwnd), popups) { return None; }
         identity(hwnd).filter(|id| id.pid != GetCurrentProcessId() && !crate::tray::owns_panel(id.pid))
     }
     unsafe extern "system" fn apply_window(hwnd: Hwnd, data: Lparam) -> Bool {
@@ -500,7 +536,7 @@ mod win {
         if STATE.with(|s| s.try_borrow().is_ok_and(|state| !state.enabled)) { return; }
         if event == OBJECT_LOCATIONCHANGE && hwnd != GetForegroundWindow() { return; }
         let host = HOST.load(Ordering::Relaxed);
-        if host != 0 && (event == OBJECT_DESTROY || eligible(hwnd).is_some()) {
+        if host != 0 && (event == OBJECT_DESTROY || eligible(hwnd, true).is_some()) {
             PostMessageW(host, WM_APP_EVENT, event as usize, hwnd);
         }
     }
@@ -591,6 +627,21 @@ mod win {
                 tray(host, NIM_MODIFY, enabled);
             }
             CMD_REFRESH => {STATE.with(|s| s.borrow_mut().refresh(host));}
+            CMD_POPUPS => {
+                STATE.with(|state| {
+                    let mut s = state.borrow_mut();
+                    if !startup::set_popups(!s.popups) {
+                        drop(s);
+                        error("Could not save the dialogs and popups setting.");
+                        return;
+                    }
+                    s.popups = !s.popups;
+                    if !s.popups {
+                        s.restore_matching(|h| is_dialog(h) || GetWindowLongPtrW(h, -16) as u32 & super::WS_POPUP != 0);
+                    }
+                    s.refresh(host);
+                });
+            }
             CMD_STARTUP => {
                 if !startup::toggle() { log("ERROR: Startup change failed");error("Could not change the sign-in startup setting."); }
             }
@@ -600,12 +651,12 @@ mod win {
     }
     unsafe extern "system" fn wnd_proc(host: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lresult {
         match msg {
-            WM_CONTROL if w<=5 => {
+            WM_CONTROL if w<=6 => {
                 if !STATE.with(|s|s.try_borrow_mut().is_ok()){return 0;}
                 if w!=0 {command(host,w as i32);}
                 STATE.with(|s|{
                     let state=s.borrow();
-                    1 | ((state.enabled as isize)<<1) | ((startup::enabled() as isize)<<2) | ((state.saved.len() as isize)<<3)
+                    1 | ((state.enabled as isize)<<1) | ((startup::enabled() as isize)<<2) | ((state.popups as isize)<<3) | ((state.saved.len() as isize)<<4)
                 })
             }
             menu::WM_MEASUREITEM => menu::measure(l),
@@ -758,9 +809,17 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test] fn resizable_window() { assert!(eligible_style(WS_THICKFRAME)); }
-    #[test] fn captioned_dialog() { assert!(eligible_style(WS_CAPTION)); }
-    #[test] fn menu_without_frame() { assert!(!eligible_style(0x8000_0000)); }
-    #[test] fn child_excluded() { assert!(!eligible_style(WS_CHILD | WS_CAPTION)); }
-    #[test] fn partial_caption_excluded() { assert!(!eligible_style(0x0040_0000)); }
+    #[test] fn resizable_window() { assert!(eligible_style(WS_THICKFRAME, false, false)); }
+    #[test]
+    fn dialogs_and_popups_are_opt_in() {
+        for (style, dialog) in [(WS_POPUP, false), (WS_POPUP | WS_CAPTION, false), (WS_CAPTION, true)] {
+            assert!(!eligible_style(style, dialog, false));
+            assert!(eligible_style(style, dialog, true));
+            assert!(!eligible_style(style | WS_CHILD, dialog, true));
+        }
+    }
+    #[test] fn captioned_window() { assert!(eligible_style(WS_CAPTION, false, false)); }
+    #[test] fn menu_without_frame() { assert!(!eligible_style(0x8000_0000, false, false)); }
+    #[test] fn child_excluded() { assert!(!eligible_style(WS_CHILD | WS_CAPTION, false, false)); }
+    #[test] fn partial_caption_excluded() { assert!(!eligible_style(0x0040_0000, false, false)); }
 }

@@ -73,3 +73,15 @@ pub unsafe fn toggle() -> bool {
         false
     }
 }
+
+const POPUPS: &str = "IncludePopups";
+
+pub unsafe fn popups() -> bool {
+    matches!(super::read_dword(SETTINGS, POPUPS), Ok(1))
+}
+
+pub unsafe fn set_popups(on: bool) -> bool {
+    let value = u32::from(on);
+    RegSetKeyValueW(super::HKCU, wide(SETTINGS).as_ptr(), wide(POPUPS).as_ptr(),
+        REG_DWORD, (&value as *const u32).cast(), 4) == 0
+}

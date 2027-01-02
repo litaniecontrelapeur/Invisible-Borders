@@ -28,7 +28,8 @@ jobs:
           $metadata = cargo metadata --format-version 1 --no-deps --offline --locked | ConvertFrom-Json
           $project = $metadata.packages | Where-Object name -eq 'invisible-borders'
           if ($project.version -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected a stable version' }
-          "version=$($project.version)" >> $env:GITHUB_OUTPUT
+          $version = $project.version -replace '\.0$', ''
+          "version=$version" >> $env:GITHUB_OUTPUT
       - name: Run unit tests
         run: cargo test --locked --target x86_64-pc-windows-msvc
       - name: Build optimized standalone executable

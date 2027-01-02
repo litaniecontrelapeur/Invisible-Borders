@@ -83,6 +83,34 @@ unsafe fn pixels<const N: usize>(hwnd: Hwnd, points: [Point; N]) -> Option<[u32;
     if points.iter().any(|&pt| super::GetAncestor(WindowFromPoint(pt), 2) != hwnd) {
         return None;
     }
+    screen_pixels(points)
+}
+
+// XAML hit testing can return the window behind Open With even inside
+// its visible title area. Only sample the active dialog, away from corners.
+pub unsafe fn dialog_surface(hwnd: Hwnd) -> Option<u32> {
+    if super::GetForegroundWindow() != hwnd { return None; }
+    let (rect, thickness) = geometry(hwnd)?;
+    let x = (rect.left + rect.right) / 2;
+    let y = rect.top + thickness.max(1) + 1;
+    if rect.right - rect.left < 120 || y + 2 >= rect.bottom { return None; }
+    let points = std::array::from_fn::<_, 6, _>(|i| Point {
+        x: x + (i as i32 % 3 - 1) * 24,
+        y: y + (i as i32 / 3) * 2,
+    });
+    let colors = screen_pixels(points)?;
+    if super::GetForegroundWindow() != hwnd { return None; }
+    uniform_surface(colors)
+}
+
+fn uniform_surface(colors: [u32; 6]) -> Option<u32> {
+    let center = colors[1];
+    colors.iter().all(|&c| [0, 8, 16].into_iter().all(|shift| {
+        ((c >> shift) & 255u32).abs_diff((center >> shift) & 255) <= 3
+    })).then_some(center)
+}
+
+unsafe fn screen_pixels<const N: usize>(points: [Point; N]) -> Option<[u32; N]> {
     let dc = GetDC(0);
     if dc == 0 { return None; }
     let colors = points.map(|pt| GetPixel(dc, pt.x, pt.y));
@@ -144,6 +172,15 @@ mod tests {
             assert_eq!(match_line(samples, NONE), NONE);
         }
         assert_eq!(match_line([0x222222; 9], NONE), NONE);
+    }
+
+    #[test]
+    fn dialog_surface_accepts_minor_variation_but_rejects_content() {
+        let mut colors = [0x323232; 6];
+        colors[0] = 0x333333;
+        assert_eq!(uniform_surface(colors), Some(0x323232));
+        colors[5] = 0xffffff;
+        assert_eq!(uniform_surface(colors), None);
     }
 
     #[test]

@@ -1,0 +1,4 @@
+# Bundled LLD accepts the same Win32 .res icon resources as MSVC.
+[target.x86_64-pc-windows-gnu]
+linker = "rust-lld"
+rustflags = ["-C", "linker-flavor=ld.lld"]

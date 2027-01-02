@@ -44,7 +44,7 @@ pub fn open() -> eframe::Result {
     )
 }
 
-type Status = Option<(bool, bool, usize)>;
+type Status = Option<(bool, bool, bool, usize)>;
 struct Controller {
     commands: SyncSender<usize>,
     replies: Receiver<(usize, Status)>,
@@ -108,6 +108,7 @@ struct Dashboard {
     armed: Option<Instant>,
     enabled: bool,
     startup: bool,
+    popups: bool,
     count: usize,
     controller: Option<Controller>,
     busy: bool,
@@ -170,7 +171,7 @@ impl Dashboard {
             if command != 0 {
                 self.busy = false;
             }
-            let Some((enabled, startup, count)) = status else {
+            let Some((enabled, startup, popups, count)) = status else {
                 self.ready = false;
                 self.notice("Controller unavailable", false);
                 continue;
@@ -178,6 +179,7 @@ impl Dashboard {
             self.ready = true;
             self.enabled = enabled;
             self.startup = startup;
+            self.popups = popups;
             self.count = count;
             match command {
                 0 => {}
@@ -187,6 +189,8 @@ impl Dashboard {
                         1 if enabled => "Invisible borders enabled",
                         1 => "Borders paused",
                         2 => "Borders reapplied",
+                        6 if popups => "Dialogs and popups included",
+                        6 => "Dialogs and popups excluded",
                         4 if startup => "Startup enabled",
                         _ => "Startup disabled",
                     },
@@ -278,7 +282,7 @@ impl Dashboard {
                             "Exit and restore borders",
                         ][n]
                     } else {
-                        ["Start at sign-in", "Taskbar icon", "Close button"][n]
+                        ["Start at sign-in", "Taskbar icon", "Dialogs and popups"][n]
                     };
                     line.label(Text::new(label).size(14.));
                     if borders && n == 1 {
@@ -312,10 +316,8 @@ impl Dashboard {
                             if response.clicked() {
                                 action = Some(n + 1);
                             }
-                        } else if n == 2 {
-                            ui.label(Text::new("Hide to tray").color(p.muted));
                         } else {
-                            let on = if n == 0 { self.startup } else { self.taskbar };
+                            let on = [self.startup, self.taskbar, self.popups][n];
                             if switch(ui, label, on) {
                                 action = Some(n + 4);
                             }
@@ -471,13 +473,13 @@ mod tests {
             if command == 1 {
                 active = !active;
             }
-            Some((active, false, if active { 3 } else { 0 }))
+            Some((active, false, false, if active { 3 } else { 0 }))
         })
         .unwrap();
         let wait = Duration::from_secs(2);
         assert_eq!(
             controller.replies.recv_timeout(wait).unwrap(),
-            (0, Some((true, false, 3)))
+            (0, Some((true, false, false, 3)))
         );
         for command in [1, 1, 2].into_iter().cycle().take(90) {
             controller.commands.try_send(command).unwrap();
@@ -496,11 +498,11 @@ mod tests {
     }
     #[test]
     fn idle_polling_only_repaints_on_change_or_command() {
-        let active = Some((true, false, 3));
+        let active = Some((true, false, false, 3));
         assert!(should_notify(None, active, 0));
         assert!(!should_notify(Some(active), active, 0));
         assert!(should_notify(Some(active), active, 2));
-        assert!(should_notify(Some(active), Some((false, false, 0)), 0));
+        assert!(should_notify(Some(active), Some((false, false, false, 0)), 0));
         assert!(should_notify(Some(active), None, 0));
         assert!(!should_notify(Some(None), None, 0));
         assert!(should_notify(Some(None), active, 0));
